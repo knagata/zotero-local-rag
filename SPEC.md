@@ -45,6 +45,11 @@ query-ready corpus while outstanding PDFs remain explicitly unindexed; it does
 not certify a full DB audit. Subsequent refresh requires the unchanged full DB
 audit to pass, then publishes a new pointer and restarts query services. A failed
 update or snapshot validation retains the previous search generation.
+Management workflows keep audit-time publication so newly indexed body text is
+available while summaries are being generated. After successful summary indexing,
+`--publish-search` refreshes the search snapshot using the same audit report.
+The publisher revalidates the audited inputs under the writer lock and applies
+the existing partial-publication allowlist when present.
 
 ## Extraction and quality routing
 

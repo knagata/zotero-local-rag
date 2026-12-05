@@ -512,7 +512,7 @@ if [[ "$run_summaries" == "1" ]]; then
     if require_gate "要約の差分更新"; then
         run_step "DeepSeek 文書構造V3要約・検索索引更新（差分・${summary_batch_size}件バッチ・${summary_workers}並列）" \
             uv run python scripts/build_structure_summaries.py --all --mode llm --limit "$summary_batch_size" --workers "$summary_workers" --embed \
-            --database-gate "$gate_path"
+            --database-gate "$gate_path" --publish-search
     fi
 fi
 
@@ -525,7 +525,7 @@ if [[ "$run_bulk_summary" == "1" ]]; then
         bulk_summary_workers="${SUMMARY_BULK_WORKERS:-20}"
         run_step "DeepSeek 階層AI要約生成・要約索引構築（全件・${bulk_summary_workers}並列）" \
             uv run python scripts/build_structure_summaries.py --all --mode llm \
-            --workers "$bulk_summary_workers" --embed --database-gate "$gate_path"
+            --workers "$bulk_summary_workers" --embed --database-gate "$gate_path" --publish-search
         run_step "階層要約・要約索引監査" \
             uv run python scripts/audit_structure_summaries.py \
             --output "${SERVER_SUMMARY_AUDIT_PATH:-data/quality/server_summary_audit.json}"

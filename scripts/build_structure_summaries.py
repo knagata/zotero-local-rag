@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -174,13 +175,30 @@ def main() -> None:
              "(sequential, unchanged behavior).",
     )
     parser.add_argument("--allow-pending-ocr", action="store_true", help="Use only items approved by the indexed-data audit")
+    parser.add_argument("--publish-search", action="store_true",
+                        help="Publish the audited search DB after successful summary indexing")
     args = parser.parse_args()
+    if args.publish_search and not (args.embed and args.database_gate):
+        parser.error("--publish-search requires --embed and --database-gate")
     if args.dry_run:
         _run_selected_summaries(args, parser)
     else:
         from src.indexing_lock import held, default_path
         with held(default_path(ROOT)):
             _run_selected_summaries(args, parser)
+        if args.publish_search:
+            _publish_search(args)
+
+
+def _publish_search(args: argparse.Namespace) -> None:
+    # The publisher revalidates the audit under its own writer lock. Start a
+    # fresh process after the summary writer releases its lock and DB handles.
+    command = [sys.executable, str(ROOT / "scripts/publish_search_snapshot.py"),
+               "--database-gate", str(args.database_gate.resolve()), "--restart-services"]
+    if args.allow_pending_ocr:
+        command.append("--partial")
+    print("[検索DB更新] 保存済みの階層要約を検索へ反映します。", flush=True)
+    subprocess.run(command, cwd=ROOT, check=True)
 
 
 def _run_selected_summaries(args, parser) -> None:
@@ -189,9 +207,9 @@ def _run_selected_summaries(args, parser) -> None:
         parser.error(f"--collection must be {V3_COLLECTION!r}; the legacy data plane is retired")
     if args.workers < 1:
         parser.error("--workers must be at least 1")
-    if (args.mode == "llm" and not args.dry_run) or args.allow_pending_ocr:
+    if ((args.mode == "llm" or args.publish_search) and not args.dry_run) or args.allow_pending_ocr:
         if not args.database_gate:
-            parser.error("--mode llm requires --database-gate from audit_v3_cutover.py --new-only")
+            parser.error("This operation requires --database-gate from audit_v3_cutover.py --new-only")
         try:
             database_report = validate_database_gate(
                 args.database_gate, collection_name=args.collection,

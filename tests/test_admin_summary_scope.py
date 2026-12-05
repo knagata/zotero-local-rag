@@ -14,6 +14,7 @@ def test_summary_job_processes_all_differences_without_forcing_regeneration(tmp_
     assert '--force' not in command
     assert command[command.index('--workers') + 1] == '10'
     assert '--database-gate' in command and '--embed' in command
+    assert '--publish-search' in command
     assert job.paid is True
     stage = next(s for s in public_stages(definitions) if s['key'] == 'summary_batch')
     assert stage['label'] == '階層要約の差分更新（全件）'

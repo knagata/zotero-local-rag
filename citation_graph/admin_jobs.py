@@ -104,12 +104,12 @@ def job_definitions(root: Path = ROOT) -> dict[str, JobDefinition]:
         ),
         "summary_batch": JobDefinition(
             "summary_batch", "階層要約の差分更新（全件）",
-            "既存の監査済み本文・構造から差分すべてをDeepSeekで要約します。OCR待ち資料は対象外です。",
+            "既存の監査済み本文・構造から差分すべてをDeepSeekで要約します。索引化後に検索へ反映します。OCR待ち資料は対象外です。",
             (
                 ("階層要約の全差分更新", (
                     python, str(root / "scripts" / "build_structure_summaries.py"),
                     "--all", "--mode", "llm", "--workers", "10",
-                    "--embed", "--database-gate", gate, "--allow-pending-ocr",
+                    "--embed", "--database-gate", gate, "--allow-pending-ocr", "--publish-search",
                 )),
             ),
             paid=True,

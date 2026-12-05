@@ -178,7 +178,7 @@ class MaintenanceCommandTests(unittest.TestCase):
             "run python scripts/rebuild_document_structure.py --all",
             "run python scripts/run_db_audit.py",
             f"run python scripts/build_structure_summaries.py --all --mode llm --limit 10 "
-            f"--workers 10 --embed --database-gate {gate}",
+            f"--workers 10 --embed --database-gate {gate} --publish-search",
             "run python scripts/list_artifact_status.py --unresolved-only",
             "run python scripts/check_chroma_health.py --output data/quality/server_chroma_health.json",
             "run python scripts/show_effective_config.py --json",
@@ -266,7 +266,7 @@ class MaintenanceCommandTests(unittest.TestCase):
             # fresh structure, even though the audit itself was declined.
             "run python scripts/rebuild_document_structure.py --all",
             f"run python scripts/build_structure_summaries.py --all --mode llm "
-            f"--workers 20 --embed --database-gate {gate}",
+            f"--workers 20 --embed --database-gate {gate} --publish-search",
             "run python scripts/audit_structure_summaries.py "
             f"--output {summary_audit}",
             "run python scripts/list_artifact_status.py --unresolved-only",

@@ -126,7 +126,7 @@ def restore_services(labels: list[str]) -> None:
 
 
 def publish(root: Path, *, initialize: bool = False, restart_services: bool = False,
-            partial: bool = False) -> dict:
+            partial: bool = False, database_gate: Path | None = None) -> dict:
     if initialize and partial:
         raise ValueError("Initial snapshot setup cannot use partial audit mode")
     with held(default_path(root)):
@@ -139,7 +139,7 @@ def publish(root: Path, *, initialize: bool = False, restart_services: bool = Fa
         if (data.get("hnsw_validated") is not True or data.get("inflight_attachments")
                 or data.get("post_index_pending")):
             raise ValueError("Cannot publish an incomplete indexing generation")
-        gate_path = resolve_configured_path(root, os.environ.get(
+        gate_path = database_gate or resolve_configured_path(root, os.environ.get(
             "SERVER_DB_GATE_PATH", root / "data" / "quality" / "server_database_gate.json"))
         gate = json.loads(gate_path.read_text()) if gate_path.exists() else {}
         audit_passed = gate.get("gate", {}).get("passed") is True
@@ -282,9 +282,11 @@ def main() -> None:
     parser.add_argument("--restart-services", action="store_true")
     parser.add_argument("--partial", action="store_true",
                         help="Publish only items approved by the indexed-data audit")
+    parser.add_argument("--database-gate", type=Path, help="Audit report to validate before publication")
     args = parser.parse_args()
     os.environ.update(environment_with_saved_dotenv(ROOT))
-    record = publish(ROOT, initialize=args.initialize, restart_services=args.restart_services, partial=args.partial)
+    record = publish(ROOT, initialize=args.initialize, restart_services=args.restart_services, partial=args.partial,
+                     database_gate=args.database_gate)
     print(json.dumps({key: record[key] for key in ("generation", "attachments", "audit_passed", "partial", "eligible_items", "excluded_items")}), flush=True)
 
 
