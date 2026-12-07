@@ -246,6 +246,13 @@ excluded from body, summary, lexical, and relation search copies. The failed sou
 report and exact exclusion set are bound by SHA256 and revalidated only for partial
 use. Global, unknown, ambiguous, stale, or changed audit evidence blocks publication.
 
+Routine DB audits may reuse per-page source character counts from their preceding
+source report only after checking the PDF's current SHA256 and measurement
+implementation and parser version. The audit compares against live indexed text
+and checks all index invariants on every run. A fresh-source run recalculates all
+PDF page counts. Limited checks do not seed the full-audit cache. The original
+PDF must be readable and remain unchanged during measurement or cache lookup.
+
 
 Normal library updates resume existing OCR Batch results before indexing:
 status retrieval, collection, and adoption of quality-passing results send no new

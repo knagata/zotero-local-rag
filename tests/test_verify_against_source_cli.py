@@ -100,3 +100,30 @@ def test_missing_pdf_is_a_failure_instead_of_skipped(tmp_path):
         patch.object(sys, "argv", ["verify_against_source.py", "--collection", "zotero_paragraphs_v3"]),
     ):
         assert MODULE.main() == 2
+
+
+def test_cached_pdf_measurement_still_detects_live_index_loss(tmp_path, monkeypatch):
+    import json
+    import fitz
+
+    source = tmp_path / "source.pdf"
+    output = tmp_path / "audit.json"
+    with fitz.open() as pdf:
+        pdf.new_page().insert_text((50, 50), "Text on this page needs to remain searchable.")
+        pdf.save(source)
+    row = {"id": "row", "text": "Indexed text",
+           "metadata": {"attachmentKey": "ATT", "itemKey": "ITEM", "page": 1}}
+    monkeypatch.setattr(MODULE, "_collection_rows", lambda *args, **kwargs: [row])
+    monkeypatch.setattr(MODULE, "load_manifest", lambda path: {
+        "files": {"ATT": {"pdf_path": str(source)}}})
+    monkeypatch.setattr(MODULE, "get_db_connection", _connection)
+    monkeypatch.setattr(sys, "argv", ["verify_against_source.py", "--collection", "zotero_paragraphs_v3",
+                                     "--reuse-source-pages", "--output", str(output)])
+    assert MODULE.main() == 0
+    assert json.loads(output.read_text())["source_page_cache"]["measured"] == 1
+
+    monkeypatch.setattr(MODULE, "_collection_rows", lambda *args, **kwargs: [])
+    assert MODULE.main() == 2
+    report = json.loads(output.read_text())
+    assert report["source_page_cache"]["reused"] == 1
+    assert report["documents"][0]["lost_pages"] == [1]

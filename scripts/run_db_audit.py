@@ -19,6 +19,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,7 +46,8 @@ class AuditFailure(SystemExit):
 
 
 def _run(*args: str) -> None:
-    print(f"\n>> {' '.join(args)}")
+    print(f"\n>> {' '.join(args)}", flush=True)
+    started = time.monotonic()
     command = list(args)
     if command and command[0] == "python":
         # Browser-admin jobs run under the project's virtualenv, while
@@ -55,6 +57,7 @@ def _run(*args: str) -> None:
     output = Path(command[command.index("--output") + 1]) if "--output" in command else None
     previous = output.stat().st_mtime_ns if output and output.exists() else None
     result = subprocess.run(command, cwd=ROOT)
+    print(f"[DB監査] {Path(command[1]).stem} {time.monotonic() - started:.1f}秒", flush=True)
     if result.returncode != 0:
         _explain_failure(output, previous, result.returncode)
         report = None
@@ -173,9 +176,9 @@ def _validated_report_paths(root: Path | None = None) -> tuple[Path, Path, Path,
     return outputs
 
 
-def _audit_once() -> None:
+def _audit_once(*, full_source_check: bool = False) -> None:
     try:
-        gate_path, zotero_audit_path, source_audit_path, _status_path = _validated_report_paths()
+        gate_path, zotero_audit_path, source_audit_path, status_path = _validated_report_paths()
     except (RuntimeError, OSError, ValueError) as exc:
         raise SystemExit(f"[停止] {exc}") from exc
     # A failed re-audit must never leave a previous passing gate available for
@@ -208,15 +211,18 @@ def _audit_once() -> None:
     lexical_db = lexical_path(ROOT)
     collection = os.environ.get("CHROMA_COLLECTION", V3_COLLECTION)
 
+    _write_status(status_path, "running", "Zoteroの添付と索引管理記録を照合しています。")
     _run(
         "python", "scripts/verify_zotero_reconciliation.py",
         "--manifest", str(manifest), "--output", str(zotero_audit_path),
     )
+    _write_status(status_path, "running", "PDF原本と索引のページを照合しています。")
     try:
         _run(
             "python", "scripts/verify_against_source.py",
             "--collection", collection, "--manifest", str(manifest),
             "--chroma-dir", str(chroma_directory), "--output", str(source_audit_path),
+            "--reuse-source-pages", *(("--full-source-check",) if full_source_check else ()),
         )
     except AuditFailure as failure:
         if failure.code != 2 or not failure.report:
@@ -224,6 +230,7 @@ def _audit_once() -> None:
         from src.partial_source_audit import source_exclusions
         source_exclusions(failure.report)  # only bounded lost-page failures may continue
         print("[情報] 原本照合は不合格です。対象資料を除外できるか後続監査で確認します。")
+    _write_status(status_path, "running", "全文索引・ベクトル索引・文書構造の整合性を検査しています。")
     _run(
         "python", "scripts/audit_v3_cutover.py",
         "--new-only", "--new-collection", collection, "--manifest", str(manifest),
@@ -283,6 +290,8 @@ def main(argv: list[str] | None = ()) -> None:
     parser.add_argument("--allow-partial-index", "--allow-pending-ocr", dest="allow_partial_index",
                         action="store_true",
                         help="Keep the full audit failed but publish the individually audited searchable subset")
+    parser.add_argument("--full-source-check", action="store_true",
+                        help="Re-measure text on every original PDF page")
     args = parser.parse_args(argv)
     from src.audit_repair import repair_derived_data
     try:
@@ -290,6 +299,7 @@ def main(argv: list[str] | None = ()) -> None:
     except (RuntimeError, OSError, ValueError) as exc:
         raise SystemExit(f"[停止] {exc}") from exc
     status_path = paths[3]
+    source_options = {"full_source_check": True} if args.full_source_check else {}
     # Keep the same generation stable across checks, backup, repair and re-audit.
     partial_report = None
     with held(default_path(ROOT)):
@@ -298,7 +308,7 @@ def main(argv: list[str] | None = ()) -> None:
         findings = []
         try:
             try:
-                _audit_once()
+                _audit_once(**source_options)
             except AuditFailure as failure:
                 from src.audit_diagnostics import report_failure_details
                 findings = report_failure_details(failure.report or {})
@@ -309,7 +319,7 @@ def main(argv: list[str] | None = ()) -> None:
                 if repair["repaired"]:
                     _write_status(status_path, "running", "自動修復後、同じ基準で全DB監査を再実行しています。", repair=repair)
                     try:
-                        _audit_once()  # exactly one retry, all three original audits
+                        _audit_once(**source_options)  # exactly one retry, all three original audits
                     except AuditFailure as retry:
                         from src.audit_diagnostics import report_failure_details
                         findings = report_failure_details(retry.report or {})
@@ -345,7 +355,7 @@ def main(argv: list[str] | None = ()) -> None:
             print(f"[必要な作業] {message}", flush=True)
             raise
         if partial_report is None:
-            _write_status(status_path, "completed", "DB監査に合格しました。", repair=repair)
+            _write_status(status_path, "running", "DB監査に合格しました。検索用DBの公開を確認しています。", repair=repair)
     if partial_report is not None:
         try:
             _refresh_search_snapshot(partial=True)
@@ -361,7 +371,14 @@ def main(argv: list[str] | None = ()) -> None:
                       excluded_items=len(indexed.get("excluded_item_keys", [])),
                       pending_ocr_attachments=indexed.get("pending_ocr_attachments", []))
         return
-    _refresh_search_snapshot()
+    started = time.monotonic()
+    try:
+        _refresh_search_snapshot()
+    except (subprocess.SubprocessError, RuntimeError, OSError, ValueError, KeyboardInterrupt) as exc:
+        _write_status(status_path, "failed", f"DB監査は合格しましたが、検索公開を完了できませんでした：{exc}", repair=repair)
+        raise
+    print(f"[DB監査] 検索公開 {time.monotonic() - started:.1f}秒", flush=True)
+    _write_status(status_path, "completed", "DB監査に合格しました。", repair=repair)
 
 
 if __name__ == "__main__":

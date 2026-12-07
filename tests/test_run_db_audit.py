@@ -361,3 +361,23 @@ def test_source_failure_log_names_the_problem_instead_of_internal_reason_code(tm
     output.write_text(json.dumps({'gate':{'passed':False,'global_failures':['source_verification_failed']}}))
     run_db_audit._explain_failure(output, None, 2)
     assert '原本照合で本文の欠落' in capsys.readouterr().out
+
+
+def test_successful_audit_is_not_reported_complete_before_publication(tmp_path):
+    import json
+    import subprocess
+
+    status = tmp_path / "data/quality/server_database_audit_status.json"
+
+    def fail_publication():
+        current = json.loads(status.read_text())
+        assert current["status"] == "running"
+        assert "公開" in current["message"]
+        raise subprocess.CalledProcessError(1, ["publish"])
+
+    with patch.dict("os.environ", _env(tmp_path), clear=True), \
+         patch.object(run_db_audit, "_audit_once"), \
+         patch.object(run_db_audit, "_refresh_search_snapshot", side_effect=fail_publication):
+        with pytest.raises(subprocess.CalledProcessError):
+            run_db_audit.main()
+    assert "検索公開を完了できませんでした" in json.loads(status.read_text())["message"]
