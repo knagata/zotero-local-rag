@@ -148,12 +148,14 @@ def live_database_state_fingerprint(
     )
 
 
-def validate_database_gate(report_path: Path, *, collection_name: str | None = None,
-                           allow_pending_ocr: bool = False) -> dict[str, Any]:
-    """Fail closed unless a passing audit describes the current DB generation."""
+def read_database_gate(report_path: Path, *, collection_name: str | None = None,
+                       allow_pending_ocr: bool = False) -> dict[str, Any]:
+    """Validate the audit certificate and external reports without scanning the DB."""
     try:
         report = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        if not isinstance(report, Mapping):
+            raise TypeError("Expected a JSON object")
+    except (OSError, ValueError, TypeError) as exc:
         raise RuntimeError(f"Database audit report is unreadable: {report_path}") from exc
     gate = report.get("gate") if isinstance(report.get("gate"), Mapping) else {}
     state = report.get("database_state") if isinstance(report.get("database_state"), Mapping) else {}
@@ -179,8 +181,17 @@ def validate_database_gate(report_path: Path, *, collection_name: str | None = N
     required = ("fingerprint", "manifest_path", "lexical_db_path", "pipeline_config_path")
     if any(not state.get(key) for key in required):
         raise RuntimeError("Database audit lacks a complete state attestation.")
+    return report
+
+
+def validate_database_gate(report_path: Path, *, collection_name: str | None = None,
+                           allow_pending_ocr: bool = False) -> dict[str, Any]:
+    """Fail closed unless a passing audit describes the current DB generation."""
+    report = read_database_gate(report_path, collection_name=collection_name,
+                                allow_pending_ocr=allow_pending_ocr)
+    state = report["database_state"]
     current = live_database_state_fingerprint(
-        collection_name=audited_collection,
+        collection_name=report["new_collection"],
         manifest_path=Path(str(state["manifest_path"])),
         lexical_db_path=Path(str(state["lexical_db_path"])),
         pipeline_config_path=Path(str(state["pipeline_config_path"])),

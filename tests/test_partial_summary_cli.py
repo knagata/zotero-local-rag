@@ -37,7 +37,7 @@ def test_audit_partial_success_publishes_only_indexed_subset(tmp_path, monkeypat
     monkeypatch.setattr(cli, '_refresh_search_snapshot', publish)
     cli.main(['--allow-partial-index'])
     assert json.loads(paths[3].read_text())['status'] == 'completed_partial'
-    publish.assert_called_once_with(partial=True)
+    publish.assert_called_once_with(database_gate=paths[0], writer=None, partial=True)
     assert report['gate']['passed'] is False
 
 

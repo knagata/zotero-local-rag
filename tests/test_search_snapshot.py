@@ -320,7 +320,7 @@ def test_import_index_child_restores_canonical_environment(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize('fail', [False, True])
-def test_audit_refreshes_reader_only_after_success_and_lock_release(tmp_path, monkeypatch, fail):
+def test_audit_refreshes_reader_only_after_success_and_under_same_lock(tmp_path, monkeypatch, fail):
     from scripts import run_db_audit as audit
     fake_snapshot(tmp_path)
     monkeypatch.setattr(audit, 'ROOT', tmp_path)
@@ -331,10 +331,13 @@ def test_audit_refreshes_reader_only_after_success_and_lock_release(tmp_path, mo
             raise audit.AuditFailure(2)
     monkeypatch.setattr(audit, '_audit_once', check)
     calls = []
-    def run(*args, **kwargs):
-        assert not indexing_lock.default_path(tmp_path).exists()
-        calls.append(args)
-    monkeypatch.setattr(audit.subprocess, 'run', run)
+    def publish(root, *, database_gate, partial, writer):
+        assert json.loads(indexing_lock.default_path(root).read_text()) == writer
+        assert database_gate == paths[0]
+        assert partial is False
+        calls.append(database_gate)
+        return {"generation": "fixture", "attachments": 0, "audit_passed": True, "partial": False}
+    monkeypatch.setattr(publisher, 'publish_after_audit', publish)
     if fail:
         with pytest.raises(audit.AuditFailure):
             audit.main()
@@ -491,3 +494,37 @@ def test_refresh_revalidates_generation_under_writer_lock(tmp_path, monkeypatch,
         assert publisher.publish(tmp_path)["generation"] == old["generation"]
         assert checks == ["validate", "copy"]
     assert not indexing_lock.default_path(tmp_path).exists()
+
+
+def test_fresh_audit_publishes_same_paths_without_rescanning(tmp_path, monkeypatch):
+    from src import database_gate
+    from src.v3_data_plane import lexical_path, manifest_path, pipeline_config_path
+    native_source(tmp_path, monkeypatch)
+    old = publisher.publish(tmp_path, initialize=True)
+    gate = tmp_path / "gate.json"
+    external = tmp_path / "report.json"
+    external.write_text('{"passed": true}')
+    report = {
+        "new_only": True, "new_collection": "zotero_paragraphs_v3", "gate": {"passed": True},
+        "external_audits": {
+            key: database_gate.external_audit_attestation(external)
+            for key in ("zotero_reconciliation", "source_verification")
+        },
+        "database_state": {"fingerprint": "fresh", "manifest_path": str(manifest_path(tmp_path)),
+                           "lexical_db_path": str(lexical_path(tmp_path)),
+                           "pipeline_config_path": str(pipeline_config_path(tmp_path))},
+    }
+    def unexpected_scan(**kwargs):
+        pytest.fail("Already audited under the same lock")
+    monkeypatch.setattr(database_gate, "live_database_state_fingerprint", unexpected_scan)
+    monkeypatch.setattr(publisher, "loaded_services", lambda: [])
+    with indexing_lock.held(indexing_lock.default_path(tmp_path)) as writer:
+        gate.write_text(json.dumps(report))
+        with pytest.raises(RuntimeError, match="writer lock"):
+            publisher.publish_after_audit(tmp_path, database_gate=gate, partial=False, writer={})
+        published = publisher.publish_after_audit(tmp_path, database_gate=gate, partial=False, writer=writer)
+        assert published["generation"] != old["generation"] and published["audit_passed"]
+        external.write_text('{"passed": true}\n')
+        with pytest.raises(RuntimeError, match="changed after"):
+            publisher.publish_after_audit(tmp_path, database_gate=gate, partial=False, writer=writer)
+    assert snapshots.load_snapshot(tmp_path)["generation"] == published["generation"]

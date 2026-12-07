@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src import db_relations
+from src.embedder import EmbedderConfig
 from src.build_structure_summaries import (
     MAX_PARENT_INPUT_CHARS, _chunk_groups, _llm_leaf_summary, _llm_quality,
     _select_searchable_summary_rows,
@@ -70,7 +71,8 @@ class StructureSummaryV3Tests(unittest.TestCase):
         self.assertTrue(structure_summaries_are_current("ITEM", mode="llm"))
         current.assert_called_once_with("ITEM", {"source_fingerprint": "source"}, "llm")
 
-    @patch("src.build_structure_summaries.resolve_embedder_settings", return_value={})
+    @patch("src.build_structure_summaries.resolve_embedder_settings",
+           return_value=EmbedderConfig("sentence_transformers", "test-model", "cpu"))
     @patch("src.build_structure_summaries.create_embedding_function")
     @patch("src.build_structure_summaries.open_chroma_collection")
     @patch("src.build_structure_summaries.get_all_document_node_summaries")
@@ -79,6 +81,7 @@ class StructureSummaryV3Tests(unittest.TestCase):
     ):
         collection = unittest.mock.Mock()
         collection._chroma_client = None
+        collection.get.return_value = {"ids": [], "documents": [], "metadatas": []}
         open_collection.return_value = collection
         create_embedding.return_value = lambda documents: [[0.0] for _ in documents]
         rows.return_value = [{
@@ -683,3 +686,50 @@ class InheritedTitleTests(unittest.TestCase):
         surviving = _select_searchable_summary_rows(all_rows)
         self.assertEqual([r["node_id"] for r in surviving], ["leaf"])
         self.assertEqual(inherited_title("leaf", titles, parents), "Chapter One")
+
+
+def test_summary_index_reuses_current_vectors_and_repairs_changes(monkeypatch, tmp_path):
+    from importlib import import_module
+    import chromadb
+    module = import_module("src.build_structure_summaries")
+    monkeypatch.setattr(module, "CHROMA_DIR", tmp_path)
+    monkeypatch.setattr(module, "resolve_embedder_settings",
+                        lambda root: EmbedderConfig("sentence_transformers", "test-model", "cpu"))
+    def row(key, title):
+        return {"item_key": "ITEM", "node_id": key, "title": title, "summary": "Summary",
+                "node_type": "chapter", "depth": 1, "source_fingerprint": "source"}
+    rows = [row("same", "Same"), row("changed", "Old title"), row("stale", "Old node"),
+            row("missing", "Missing")]
+    monkeypatch.setattr(module, "get_all_document_node_summaries", lambda **kwargs: rows)
+    inputs = []
+    def embed(documents):
+        inputs.extend(documents)
+        return [[1., 0.] for _ in documents]
+    monkeypatch.setattr(module, "create_embedding_function", lambda cfg: embed)
+    base = "audit_fixture"
+    name = f"{base}__sum_node"
+    assert module.embed_structure_summaries(base_collection_name=base) == {"nodes": 4}
+    assert len(inputs) == 4
+    assert module.embed_structure_summaries(item_keys=set(), base_collection_name=base) == {"nodes": 0}
+    with chromadb.PersistentClient(path=str(tmp_path)) as client:
+        collection = client.get_collection(name)
+        collection.delete(ids=["sum:node:missing"])
+    rows[:] = [row("same", "Same"), row("changed", "New title"), row("missing", "Missing")]
+    inputs.clear()
+    assert module.embed_structure_summaries(base_collection_name=base) == {"nodes": 3}
+    assert inputs == ["New title\nSummary", "Missing\nSummary"]
+    with chromadb.PersistentClient(path=str(tmp_path)) as client:
+        assert set(client.get_collection(name).get(include=[])["ids"]) == {
+            "sum:node:same", "sum:node:changed", "sum:node:missing",
+        }
+    inputs.clear()
+    rows[0]["source_fingerprint"] = "changed metadata"
+    module.embed_structure_summaries(item_keys={"ITEM"}, base_collection_name=base)
+    assert inputs == []
+    with chromadb.PersistentClient(path=str(tmp_path)) as client:
+        current = client.get_collection(name).get(ids=["sum:node:same"], include=["metadatas"])
+        assert current["metadatas"][0]["source_fingerprint"] == "changed metadata"
+    monkeypatch.setattr(module, "resolve_embedder_settings",
+                        lambda root: EmbedderConfig("sentence_transformers", "changed-model", "cpu"))
+    module.embed_structure_summaries(base_collection_name=base)
+    assert len(inputs) == 3

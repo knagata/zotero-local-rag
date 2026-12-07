@@ -26,16 +26,16 @@ def test_summary_progress_reports_api_and_item_counters() -> None:
     assert "itemバッチ 1/3 完了 (success=1)" in text
 
 
-def test_limited_current_batch_does_not_request_any_embedding() -> None:
+def test_limited_current_batch_can_repair_missing_vectors() -> None:
     scope = _embedding_item_keys(
         all_items=True, limit=10,
         results=[{"item_key": f"I{index}", "status": "skipped_current"} for index in range(10)],
     )
 
-    assert scope == set()
+    assert scope == {f"I{index}" for index in range(10)}
 
 
-def test_limited_batch_embeds_only_items_whose_summaries_changed() -> None:
+def test_limited_batch_reconciles_no_failed_items() -> None:
     scope = _embedding_item_keys(
         all_items=True, limit=10, results=[
             {"item_key": "CURRENT", "status": "skipped_current"},
@@ -45,7 +45,7 @@ def test_limited_batch_embeds_only_items_whose_summaries_changed() -> None:
         ],
     )
 
-    assert scope == {"CHANGED", "EMPTY"}
+    assert scope == {"CURRENT", "CHANGED", "EMPTY"}
 
 
 def test_unlimited_all_retains_explicit_full_index_reconciliation() -> None:

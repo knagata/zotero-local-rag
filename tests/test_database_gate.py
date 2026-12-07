@@ -150,3 +150,11 @@ def test_partial_gate_keeps_generation_and_external_attestation_checks(tmp_path,
     monkeypatch.setattr(module, 'live_database_state_fingerprint', lambda **kwargs: 'changed')
     with pytest.raises(RuntimeError, match='changed after'):
         validate_database_gate(path, allow_pending_ocr=True)
+
+
+def test_gate_certificate_must_be_a_json_object(tmp_path):
+    from src.database_gate import validate_database_gate
+    path = tmp_path / "gate.json"
+    path.write_text("[]")
+    with pytest.raises(RuntimeError, match="unreadable"):
+        validate_database_gate(path)

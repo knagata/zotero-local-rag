@@ -48,8 +48,16 @@ update or snapshot validation retains the previous search generation.
 Management workflows keep audit-time publication so newly indexed body text is
 available while summaries are being generated. After successful summary indexing,
 `--publish-search` refreshes the search snapshot using the same audit report.
-The publisher revalidates the audited inputs under the writer lock and applies
-the existing partial-publication allowlist when present.
+Standalone publication revalidates the audited inputs under the writer lock.
+Publication directly after a successful or partially passing audit can reuse the
+fresh certificate while retaining the same writer lock, checking its audit files
+and canonical paths before copying. Both routes validate the new search copy and
+apply the existing partial-publication allowlist when present.
+
+Summary index reconciliation reuses a vector when its embedded text and model
+fingerprint match. Changes limited to metadata update that metadata, and stale
+IDs are removed within the requested scope. Entries without model fingerprints
+are embedded once to record their provenance.
 
 ## Extraction and quality routing
 
@@ -249,7 +257,9 @@ use. Global, unknown, ambiguous, stale, or changed audit evidence blocks publica
 Routine DB audits may reuse per-page source character counts from their preceding
 source report only after checking the PDF's current SHA256 and measurement
 implementation and parser version. The audit compares against live indexed text
-and checks all index invariants on every run. A fresh-source run recalculates all
+and checks all index invariants on every run. The source audit reads only the
+required body and metadata keys in one SQLite scan, retaining rows without
+metadata so orphan detection remains complete. A fresh-source run recalculates all
 PDF page counts. Limited checks do not seed the full-audit cache. The original
 PDF must be readable and remain unchanged during measurement or cache lookup.
 

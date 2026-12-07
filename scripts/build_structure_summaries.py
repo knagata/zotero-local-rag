@@ -98,8 +98,8 @@ def _embedding_item_keys(
     """Return the smallest safe summary-index scope for this run.
 
     ``None`` means a deliberate unlimited ``--all`` reconciliation.  A
-    limited maintenance batch must never turn into a full-library re-embed,
-    and current items need no index write at all.
+    limited maintenance batch reconciles only its selected successful items.
+    The vector reconciler can repair a missing index row for a current summary.
     """
     successful = [row for row in results if row.get("status") != "failed"]
     if all_items and limit == 0 and successful:
@@ -107,7 +107,7 @@ def _embedding_item_keys(
     return {
         str(row.get("item_key") or "")
         for row in successful
-        if row.get("status") != "skipped_current" and row.get("item_key")
+        if row.get("item_key")
     }
 
 
@@ -130,7 +130,7 @@ def _embed_completed_summaries(
     progress: SummaryProgressReporter,
 ) -> dict | None:
     scope = _embedding_item_keys(
-        all_items=bool(args.all), limit=int(args.limit), results=output,
+        all_items=bool(args.all and not args.retry_failed), limit=int(args.limit), results=output,
     )
     if not args.embed or scope == set():
         return None

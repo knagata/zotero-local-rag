@@ -27,7 +27,7 @@ try:
         get_item_processing_status, mark_artifact_status,
         replace_document_node_summary_parts, save_document_node_summary,
     )
-    from .embedder import create_embedding_function, open_chroma_collection, resolve_embedder_settings
+    from .embedder import create_embedding_function, embedder_config_payload, open_chroma_collection, resolve_embedder_settings
     from .chunk_store import active_collection_name
     from .llm_client import LLMError, RateLimitReached, get_llm_spec
     from .env_utils import load_dotenv_native
@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover
     from v3_data_plane import chroma_dir
     from document_structure import STRUCTURE_VERSION
     from db_relations import get_all_document_node_summaries, get_document_node_summary_reuse_cache, get_document_nodes, get_document_structure, get_item_processing_status, mark_artifact_status, replace_document_node_summary_parts, save_document_node_summary
-    from embedder import create_embedding_function, open_chroma_collection, resolve_embedder_settings
+    from embedder import create_embedding_function, embedder_config_payload, open_chroma_collection, resolve_embedder_settings
     from chunk_store import active_collection_name
     from llm_client import LLMError, RateLimitReached, get_llm_spec
     from env_utils import load_dotenv_native
@@ -813,13 +813,25 @@ def embed_structure_summaries(
     *, item_keys: set[str] | None = None, base_collection_name: str | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
 ) -> Dict[str, int]:
-    """Build the searchable LLM-only node-summary collection."""
+    """Reconcile the searchable LLM-only node-summary collection."""
+    if item_keys == set():
+        return {"nodes": 0}
     base = base_collection_name or active_collection_name(chroma_dir=CHROMA_DIR)
     if not base:
         raise RuntimeError("No active paragraph collection was found.")
     cfg = resolve_embedder_settings(ROOT)
-    embedding_function = create_embedding_function(cfg)
-    collection = open_chroma_collection(CHROMA_DIR, f"{base}__sum_node", embedding_function)
+    name = f"{base}__sum_node"
+    fingerprint = embedder_config_payload(cfg, None, name)["embedding_fingerprint"]
+    collection = open_chroma_collection(CHROMA_DIR, name, None)
+    try:
+        return _sync_summary_vectors(collection, cfg, fingerprint, item_keys, progress_callback)
+    finally:
+        client = getattr(collection, "_chroma_client", None)
+        if client:
+            client.close()
+
+
+def _sync_summary_vectors(collection, cfg, fingerprint, item_keys, progress_callback) -> Dict[str, int]:
     all_rows = [
         row for row in get_all_document_node_summaries(searchable_only=True)
         if item_keys is None or row["item_key"] in item_keys
@@ -828,33 +840,42 @@ def embed_structure_summaries(
     titles = {str(row["node_id"]): str(row.get("title") or "") for row in all_rows}
     parents = {str(row["node_id"]): str(row.get("parent_node_id") or "") for row in all_rows}
     rows = _select_searchable_summary_rows(all_rows)
-    if item_keys is None:
-        existing_ids = set(collection.get(include=[]).get("ids") or [])
-        expected_ids = {f"sum:node:{row['node_id']}" for row in rows}
-        stale = sorted(existing_ids - expected_ids)
-        for start in range(0, len(stale), 1000):
-            collection.delete(ids=stale[start:start + 1000])
-    else:
-        for item_key in item_keys:
-            try:
-                collection.delete(where={"itemKey": item_key})
-            except Exception:
-                pass
+    scope = {} if item_keys is None else {"where": {"itemKey": {"$in": sorted(item_keys)}}}
+    existing = collection.get(include=["documents", "metadatas"], **scope)
+    stored = dict(zip(existing["ids"], existing["documents"], strict=True))
+    stored_metadata = dict(zip(existing["ids"], existing["metadatas"], strict=True))
+    expected_ids = {f"sum:node:{row['node_id']}" for row in rows}
+    stale = sorted(stored.keys() - expected_ids)
+    metadata_updates = {}
     documents = []
     metadatas = []
     ids = []
     for row in rows:
-        ids.append(f"sum:node:{row['node_id']}")
+        chunk_id = f"sum:node:{row['node_id']}"
         heading = inherited_title(str(row["node_id"]), titles, parents)
-        documents.append("\n".join(filter(None, [heading, str(row["summary"])]))[:4000])
-        metadatas.append({
+        document = "\n".join(filter(None, [heading, str(row["summary"])]))[:4000]
+        metadata = {
             "itemKey": str(row["item_key"]), "attachmentKey": str(row.get("attachment_key") or ""),
             "node_id": str(row["node_id"]), "parent_node_id": str(row.get("parent_node_id") or ""),
             "node_type": str(row.get("node_type") or ""), "depth": int(row.get("depth") or 0),
             "title": heading, "summary_kind": "llm",
             "structure_version": STRUCTURE_VERSION,
             "source_fingerprint": str(row.get("source_fingerprint") or ""),
-        })
+            "summary_embedding_fingerprint": fingerprint,
+        }
+        old_metadata = stored_metadata.get(chunk_id) or {}
+        if (stored.get(chunk_id) == document
+                and old_metadata.get("summary_embedding_fingerprint") == fingerprint):
+            if any(old_metadata.get(key) != value for key, value in metadata.items()):
+                metadata_updates[chunk_id] = metadata
+            continue
+        ids.append(chunk_id)
+        documents.append(document)
+        metadatas.append(metadata)
+    print(f"[SUMMARY PROGRESS] 要約索引 {len(expected_ids)} 件中 "
+          f"{len(ids)} 件を再計算、{len(stale)} 件を削除", flush=True)
+    if ids:
+        embedding_function = create_embedding_function(cfg)
     batch_size = max(1, int(os.environ.get("SUMMARY_EMBED_BATCH_SIZE", "16")))
     for start in range(0, len(ids), batch_size):
         batch_ids = ids[start:start + batch_size]
@@ -865,10 +886,13 @@ def embed_structure_summaries(
         )
         if progress_callback is not None:
             progress_callback(min(start + len(batch_ids), len(ids)), len(ids))
-    client = getattr(collection, "_chroma_client", None)
-    if client:
-        client.close()
-    return {"nodes": len(ids)}
+    update_ids = list(metadata_updates)
+    for start in range(0, len(update_ids), batch_size):
+        batch_ids = update_ids[start:start + batch_size]
+        collection.update(ids=batch_ids, metadatas=[metadata_updates[key] for key in batch_ids])
+    for start in range(0, len(stale), 1000):
+        collection.delete(ids=stale[start:start + 1000])
+    return {"nodes": len(expected_ids)}
 
 
 __all__ = [

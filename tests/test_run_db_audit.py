@@ -369,7 +369,7 @@ def test_successful_audit_is_not_reported_complete_before_publication(tmp_path):
 
     status = tmp_path / "data/quality/server_database_audit_status.json"
 
-    def fail_publication():
+    def fail_publication(**kwargs):
         current = json.loads(status.read_text())
         assert current["status"] == "running"
         assert "公開" in current["message"]

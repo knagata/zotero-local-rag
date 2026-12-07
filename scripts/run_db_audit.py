@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.env_utils import environment_with_saved_dotenv, load_dotenv_native  # noqa: E402
+from src.env_utils import load_dotenv_native  # noqa: E402
 
 load_dotenv_native(ROOT)
 
@@ -270,18 +270,15 @@ def _discard_passing_gate(path: Path) -> None:
         path.unlink()
 
 
-def _refresh_search_snapshot(*, partial: bool = False) -> None:
+def _refresh_search_snapshot(*, database_gate: Path, writer: dict, partial: bool = False) -> None:
     from src.search_snapshot import pointer_path
     if pointer_path(ROOT).exists() or partial:
+        from scripts.publish_search_snapshot import publish_after_audit
         mode = "監査通過資料だけを部分公開" if partial else "全監査合格資料を公開"
         print(f"[検索DB更新] {mode}します。", flush=True)
-        command = [
-            sys.executable, str(ROOT / "scripts" / "publish_search_snapshot.py"),
-            "--restart-services",
-        ]
-        if partial:
-            command.append("--partial")
-        subprocess.run(command, cwd=ROOT, env=environment_with_saved_dotenv(ROOT), check=True)
+        record = publish_after_audit(ROOT, database_gate=database_gate, partial=partial, writer=writer)
+        print(json.dumps({key: record[key] for key in ("generation", "attachments", "audit_passed", "partial")}),
+              flush=True)
 
 
 def main(argv: list[str] | None = ()) -> None:
@@ -302,7 +299,7 @@ def main(argv: list[str] | None = ()) -> None:
     source_options = {"full_source_check": True} if args.full_source_check else {}
     # Keep the same generation stable across checks, backup, repair and re-audit.
     partial_report = None
-    with held(default_path(ROOT)):
+    with held(default_path(ROOT)) as writer:
         _write_status(status_path, "running", "DB監査を実行しています。")
         repair = {}
         findings = []
@@ -356,29 +353,29 @@ def main(argv: list[str] | None = ()) -> None:
             raise
         if partial_report is None:
             _write_status(status_path, "running", "DB監査に合格しました。検索用DBの公開を確認しています。", repair=repair)
-    if partial_report is not None:
+        if partial_report is not None:
+            try:
+                _refresh_search_snapshot(database_gate=paths[0], writer=writer, partial=True)
+            except (subprocess.SubprocessError, RuntimeError, OSError, ValueError) as exc:
+                message = f"部分公開に失敗しました。全体監査は未合格のままです：{exc}"
+                _write_status(status_path, "failed", message,
+                              eligible_items=len(partial_report["indexed_gate"].get("eligible_item_keys", [])),
+                              excluded_items=len(partial_report["indexed_gate"].get("excluded_item_keys", [])))
+                raise
+            indexed = partial_report["indexed_gate"]
+            _write_status(status_path, "completed_partial", "全体監査は未合格です。監査通過資料だけを検索側へ反映しました。",
+                          eligible_items=len(indexed.get("eligible_item_keys", [])),
+                          excluded_items=len(indexed.get("excluded_item_keys", [])),
+                          pending_ocr_attachments=indexed.get("pending_ocr_attachments", []))
+            return
+        started = time.monotonic()
         try:
-            _refresh_search_snapshot(partial=True)
-        except (subprocess.SubprocessError, RuntimeError, OSError, ValueError) as exc:
-            message = f"部分公開に失敗しました。全体監査は未合格のままです：{exc}"
-            _write_status(status_path, "failed", message,
-                          eligible_items=len(partial_report["indexed_gate"].get("eligible_item_keys", [])),
-                          excluded_items=len(partial_report["indexed_gate"].get("excluded_item_keys", [])))
+            _refresh_search_snapshot(database_gate=paths[0], writer=writer)
+        except (subprocess.SubprocessError, RuntimeError, OSError, ValueError, KeyboardInterrupt) as exc:
+            _write_status(status_path, "failed", f"DB監査は合格しましたが、検索公開を完了できませんでした：{exc}", repair=repair)
             raise
-        indexed = partial_report["indexed_gate"]
-        _write_status(status_path, "completed_partial", "全体監査は未合格です。監査通過資料だけを検索側へ反映しました。",
-                      eligible_items=len(indexed.get("eligible_item_keys", [])),
-                      excluded_items=len(indexed.get("excluded_item_keys", [])),
-                      pending_ocr_attachments=indexed.get("pending_ocr_attachments", []))
-        return
-    started = time.monotonic()
-    try:
-        _refresh_search_snapshot()
-    except (subprocess.SubprocessError, RuntimeError, OSError, ValueError, KeyboardInterrupt) as exc:
-        _write_status(status_path, "failed", f"DB監査は合格しましたが、検索公開を完了できませんでした：{exc}", repair=repair)
-        raise
-    print(f"[DB監査] 検索公開 {time.monotonic() - started:.1f}秒", flush=True)
-    _write_status(status_path, "completed", "DB監査に合格しました。", repair=repair)
+        print(f"[DB監査] 検索公開 {time.monotonic() - started:.1f}秒", flush=True)
+        _write_status(status_path, "completed", "DB監査に合格しました。", repair=repair)
 
 
 if __name__ == "__main__":

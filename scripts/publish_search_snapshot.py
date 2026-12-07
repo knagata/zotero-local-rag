@@ -17,10 +17,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from src.env_utils import environment_with_saved_dotenv
-from src.database_gate import validate_database_gate
+from src.database_gate import read_database_gate, validate_database_gate
 from src.indexing_lock import default_path, held
 from src.search_snapshot import load_snapshot, pointer_path
-from src.v3_data_plane import V3_COLLECTION, chroma_dir, lexical_path, manifest_path, resolve_configured_path
+from src.v3_data_plane import V3_COLLECTION, chroma_dir, lexical_path, manifest_path, pipeline_config_path, resolve_configured_path
 
 LABELS = ("dev.zotero-local-rag.remote-mcp", "dev.zotero-local-rag.citation-graph")
 
@@ -130,56 +130,79 @@ def publish(root: Path, *, initialize: bool = False, restart_services: bool = Fa
     if initialize and partial:
         raise ValueError("Initial snapshot setup cannot use partial audit mode")
     with held(default_path(root)):
-        previous = load_snapshot(root)
-        prune_unused_copies(root)
-        if initialize and previous is not None:
-            return previous
-        manifest = manifest_path(root)
-        data = json.loads(manifest.read_text())
-        if (data.get("hnsw_validated") is not True or data.get("inflight_attachments")
-                or data.get("post_index_pending")):
-            raise ValueError("Cannot publish an incomplete indexing generation")
-        gate_path = database_gate or resolve_configured_path(root, os.environ.get(
-            "SERVER_DB_GATE_PATH", root / "data" / "quality" / "server_database_gate.json"))
-        gate = json.loads(gate_path.read_text()) if gate_path.exists() else {}
-        audit_passed = gate.get("gate", {}).get("passed") is True
-        partial_gate = None
-        if not initialize and not audit_passed:
-            if not partial:
-                raise ValueError("Refresh requires the unchanged full DB audit to pass")
-        if not initialize:
-            # The audit releases its lock before launching this publisher. A
-            # writer may have changed the corpus in between; bind publication
-            # to the current generation while this lock prevents more writes.
+        return _publish_locked(root, initialize=initialize, restart_services=restart_services,
+                               partial=partial, database_gate=database_gate)
+
+
+def publish_after_audit(root: Path, *, database_gate: Path, partial: bool, writer: dict) -> dict:
+    """Publish the certificate just produced within this uninterrupted audit lock."""
+    lock = default_path(root)
+    owner = json.loads(lock.read_text(encoding="utf-8"))
+    if owner != writer or owner.get("pid") != os.getpid():
+        raise RuntimeError("Fresh audit publication requires the original writer lock")
+    started = datetime.fromisoformat(owner["started_at"]).timestamp()
+    if database_gate.stat().st_mtime < started:
+        raise RuntimeError("Audit certificate predates the writer lock")
+    return _publish_locked(root, initialize=False, restart_services=True, partial=partial,
+                           database_gate=database_gate, fresh_audit=True)
+
+
+def _publish_locked(root: Path, *, initialize: bool, restart_services: bool,
+                    partial: bool, database_gate: Path | None, fresh_audit: bool = False) -> dict:
+    previous = load_snapshot(root)
+    prune_unused_copies(root)
+    if initialize and previous is not None:
+        return previous
+    manifest = manifest_path(root)
+    data = json.loads(manifest.read_text())
+    if (data.get("hnsw_validated") is not True or data.get("inflight_attachments")
+            or data.get("post_index_pending")):
+        raise ValueError("Cannot publish an incomplete indexing generation")
+    gate_path = database_gate or resolve_configured_path(root, os.environ.get(
+        "SERVER_DB_GATE_PATH", root / "data" / "quality" / "server_database_gate.json"))
+    gate = json.loads(gate_path.read_text()) if gate_path.exists() else {}
+    audit_passed = gate.get("gate", {}).get("passed") is True
+    partial_gate = None
+    if not initialize and not audit_passed:
+        if not partial:
+            raise ValueError("Refresh requires the unchanged full DB audit to pass")
+    if not initialize:
+        if fresh_audit:
+            gate = read_database_gate(gate_path, collection_name=V3_COLLECTION, allow_pending_ocr=partial)
+            state = gate["database_state"]
+            expected_paths = {"manifest_path": manifest, "lexical_db_path": lexical_path(root),
+                              "pipeline_config_path": pipeline_config_path(root)}
+            if any(Path(state[key]).resolve() != path.resolve() for key, path in expected_paths.items()):
+                raise ValueError("Fresh audit covers different database paths")
+        else:
             gate = (validate_database_gate(gate_path, allow_pending_ocr=True) if partial
                     else validate_database_gate(gate_path))
-            if partial and not audit_passed:
-                partial_gate = gate.get("indexed_gate") or {}
-                if partial_gate.get("passed") is not True:
-                    raise ValueError("Partial refresh requires a passing indexed-data audit")
-        source = chroma_dir(root).resolve()
-        home = (root / "data" / "search_snapshots").resolve()
-        if source == home or home in source.parents or source in home.parents:
-            raise ValueError("Indexing and search snapshot directories overlap")
-        services = loaded_services() if restart_services else []
-        stopped = []
-        try:
-            if previous is None:
-                for label in services:
-                    stop_services([label])
-                    stopped.append(label)
-            record = build_copy(root, home, source, manifest, data, audit_passed, partial_gate)
-            temporary = pointer_path(root).with_suffix(f".{uuid.uuid4().hex}.tmp")
-            temporary.write_text(json.dumps(record, indent=2) + "\n")
-            os.replace(temporary, pointer_path(root))
-        finally:
-            if stopped:
-                restore_services(stopped)
+        if partial and not audit_passed:
+            partial_gate = gate.get("indexed_gate") or {}
+            if partial_gate.get("passed") is not True:
+                raise ValueError("Partial refresh requires a passing indexed-data audit")
+    source = chroma_dir(root).resolve()
+    home = (root / "data" / "search_snapshots").resolve()
+    if source == home or home in source.parents or source in home.parents:
+        raise ValueError("Indexing and search snapshot directories overlap")
+    services = loaded_services() if restart_services else []
+    stopped = []
+    try:
+        if previous is None:
+            for label in services:
+                stop_services([label])
+                stopped.append(label)
+        record = build_copy(root, home, source, manifest, data, audit_passed, partial_gate)
+        temporary = pointer_path(root).with_suffix(f".{uuid.uuid4().hex}.tmp")
+        temporary.write_text(json.dumps(record, indent=2) + "\n")
+        os.replace(temporary, pointer_path(root))
+    finally:
+        if stopped:
+            restore_services(stopped)
     if services and not stopped:
         for label in services:
             subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{label}"], check=True)
-    with held(default_path(root)):
-        prune_unused_copies(root)
+    prune_unused_copies(root)
     return record
 
 

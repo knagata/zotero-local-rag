@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
+from contextlib import closing
 import sys
 import tempfile
 from collections import defaultdict
@@ -53,27 +55,36 @@ CHROMA_DIR = chroma_dir(ROOT)
 
 def _collection_rows(collection_name: str, *, chroma_dir: Path = CHROMA_DIR) -> list[dict[str, Any]]:
     """Every chunk in one collection, as {"id", "text", "metadata"}."""
-    import chromadb
-
-    client = chromadb.PersistentClient(path=str(chroma_dir))
-    collection = client.get_collection(collection_name)
-    rows: list[dict[str, Any]] = []
-    offset = 0
-    while True:
-        page = collection.get(limit=5000, offset=offset, include=["metadatas", "documents"])
-        ids = page.get("ids") or []
-        if not ids:
-            break
-        documents = page.get("documents") or []
-        metadatas = page.get("metadatas") or []
-        for index, chunk_id in enumerate(ids):
-            rows.append({
-                "id": chunk_id,
-                "text": documents[index] if index < len(documents) else "",
-                "metadata": metadatas[index] if index < len(metadatas) else {},
-            })
-        offset += len(ids)
-    return rows
+    path = (chroma_dir / "chroma.sqlite3").resolve()
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=30)) as db:
+        segments = db.execute("""
+            SELECT s.id FROM segments s JOIN collections c ON s.collection = c.id
+            WHERE c.name = ? AND s.scope = 'METADATA'
+        """, (collection_name,)).fetchall()
+        if len(segments) != 1:
+            raise RuntimeError(f"Expected one metadata segment for {collection_name}, got {len(segments)}")
+        records = db.execute("""
+            SELECT e.id, e.embedding_id, m.key, m.string_value, m.int_value,
+                   m.float_value, m.bool_value
+            FROM embeddings e LEFT JOIN embedding_metadata m ON m.id = e.id
+                AND m.key IN ('chroma:document', 'itemKey', 'attachmentKey',
+                              'page', 'node_id', 'retrieval_policy')
+            WHERE e.segment_id = ?
+            ORDER BY e.id
+        """, segments[0])
+        rows: list[dict[str, Any]] = []
+        previous_id = None
+        for row_id, chunk_id, key, string, integer, floating, boolean in records:
+            if row_id != previous_id:
+                rows.append({"id": chunk_id, "text": "", "metadata": {}})
+                previous_id = row_id
+            if key is not None:
+                value = next((v for v in (string, integer, floating) if v is not None), bool(boolean))
+                if key == "chroma:document":
+                    rows[-1]["text"] = value or ""
+                else:
+                    rows[-1]["metadata"][key] = value
+        return rows
 
 
 def check_pages(args, by_attachment, documents, cache: SourcePageCache | None) -> None:

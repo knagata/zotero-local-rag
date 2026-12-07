@@ -127,3 +127,27 @@ def test_cached_pdf_measurement_still_detects_live_index_loss(tmp_path, monkeypa
     report = json.loads(output.read_text())
     assert report["source_page_cache"]["reused"] == 1
     assert report["documents"][0]["lost_pages"] == [1]
+
+
+def test_projected_scan_matches_native_fields_and_keeps_orphans(tmp_path):
+    import chromadb
+
+    client = chromadb.PersistentClient(path=str(tmp_path))
+    try:
+        collection = client.create_collection("audit_fixture", embedding_function=None)
+        collection.add(
+            ids=["orphan", "body"],
+            documents=["", "Indexed page"],
+            embeddings=[[1., 0.], [0., 1.]],
+            metadatas=[{"unrelated": "omitted"}, {"itemKey": "I", "attachmentKey": "A",
+                        "page": 1, "node_id": "N", "retrieval_policy": "normal", "other": True}],
+        )
+        native = collection.get(include=["documents", "metadatas"])
+        fields = {"itemKey", "attachmentKey", "page", "node_id", "retrieval_policy"}
+        expected = {key: (doc, {k: v for k, v in md.items() if k in fields})
+                    for key, doc, md in zip(native["ids"], native["documents"], native["metadatas"])}
+        rows = MODULE._collection_rows("audit_fixture", chroma_dir=tmp_path)
+        assert {r["id"]: (r["text"], r["metadata"]) for r in rows} == expected
+        assert MODULE.chunks_without_item(rows) == ["orphan"]
+    finally:
+        client.close()

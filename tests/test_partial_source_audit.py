@@ -106,7 +106,9 @@ def test_source_failure_reaches_cutover_and_partial_publication(tmp_path, partia
                 run_db_audit.main([])
             assert failure.value.code == 2
     if partial:
-        publish.assert_called_once_with(partial=True)
+        publish.assert_called_once()
+        assert publish.call_args.kwargs["partial"] is True
+        assert publish.call_args.kwargs["writer"]["pid"] > 0
     else:
         publish.assert_not_called()
     assert len(calls) == 3
